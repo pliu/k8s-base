@@ -1,6 +1,6 @@
 # Local Kubernetes cluster
 
-Install Docker Desktop, kind v0.27 or newer, kubectl, Helm, OpenSSL and curl 7.76 or newer. Start Docker Desktop, then run `make kind_create` to create the `agenty` cluster, start a local image registry, and install Envoy Gateway, Prometheus, Alertmanager and [centralized logging](#container-logs). The cluster has one control-plane node and one worker. The Mac's `127.0.0.1:8080` forwards to the worker's Envoy NodePort `30000`.
+Install Docker Desktop, kind v0.27 or newer, kubectl, Helm, OpenSSL and curl 7.76 or newer. Start Docker Desktop, then run `make kind_create` to create the `agenty` cluster, start a writable registry and [image caches](#public-image-caches), and install Envoy Gateway, Prometheus, Alertmanager and [centralized logging](#container-logs). The cluster has one control-plane node and one worker. The Mac's `127.0.0.1:8080` forwards to the worker's Envoy NodePort `30000`.
 
 ```sh
 make kind_create
@@ -54,9 +54,34 @@ Prometheus discovers the exporter's annotated Service and scrapes its internal `
 | `elasticsearch_cluster_health_status == 1` | The `color` label gives the current cluster health. |
 | `sum(rate(elasticsearch_indices_indexing_index_total[5m]))` | Indexing operations per second across the cluster. |
 
+## Public image caches
+
+`make kind_create` configures [pull-through caches](https://distribution.github.io/distribution/recipes/mirror/) before installing add-ons. Run `make kind_cache` to configure them on an existing cluster without redeploying anything. Keep using the original public image names in manifests and charts.
+
+| Upstream | Cache container and Docker volume | Images used here |
+| --- | --- | --- |
+| `docker.io` | `agenty-cache-docker-io` | Envoy Gateway, Envoy, Vector |
+| `quay.io` | `agenty-cache-quay-io` | Prometheus, Alertmanager, config reloader, Elasticsearch exporter |
+| `docker.elastic.co` | `agenty-cache-docker-elastic-co` | Elasticsearch, Kibana |
+| `registry.k8s.io` | `agenty-cache-registry-k8s-io` | kube-state-metrics |
+
+[Cache setup](kind/image-cache.sh) starts one Registry container per upstream on Docker's `kind` network. No host ports are published. Both nodes use [containerd mirrors](https://github.com/containerd/containerd/blob/main/docs/hosts.md) to try the local cache first and retain the upstream as a fallback. Only use these anonymous HTTP mirrors on a trusted local network.
+
+The first request downloads missing layers. Clusters share the caches across resets, with a 30-day cache lifetime. Pulling by tag can still contact the upstream to check for changes. Images already present on a node do not automatically populate the cache.
+
+Docker Desktop supplies the kind node image. It bundles core Kubernetes components such as etcd, CoreDNS, kube-proxy and the scheduler. The mirrors apply to node image pulls after setup. Docker builds, host-side commands and Helm chart downloads use their own connections.
+
+To see the caches and inspect a pull, run the following with the default cluster name.
+
+```sh
+docker ps --filter label=agenty.cache.upstream
+docker logs --tail 10 agenty-cache-quay-io
+docker exec agenty-worker curl -fsS http://agenty-cache-quay-io:5000/v2/_catalog
+```
+
 ## Build and pull local images
 
-`make kind_create` starts the registry on `localhost:5001`, configures each kind node to pull from it, and builds and pushes each image defined by `images/<name>/Dockerfile`. The build context is `images/<name>`, and the published image is `localhost:5001/<name>:dev`. Use a lowercase Docker repository name for `<name>`. `make images_push` rebuilds and pushes those images without reinstalling Envoy. Public images continue to pull from their usual registries.
+`make kind_create` starts the registry on `localhost:5001`, configures each kind node to pull from it, and builds and pushes each image defined by `images/<name>/Dockerfile`. The build context is `images/<name>`, and the published image is `localhost:5001/<name>:dev`. Use a lowercase Docker repository name for `<name>`. `make images_push` rebuilds and pushes those images without reinstalling Envoy.
 
 From the directory with your Dockerfile, build and push using the registry address:
 
