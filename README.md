@@ -1,6 +1,6 @@
 # Local Kubernetes cluster
 
-Install Docker Desktop, kind v0.27 or newer, kubectl, and Helm. Start Docker Desktop, then run `make kind_create` to create the `agenty` cluster, start a local image registry, and install Envoy Gateway, Prometheus and Alertmanager. The cluster has one control-plane node and one worker. The Mac's `127.0.0.1:8080` forwards to the worker's Envoy NodePort `30000`.
+Install Docker Desktop, kind v0.27 or newer, kubectl, Helm and curl 7.76 or newer. Start Docker Desktop, then run `make kind_create` to create the `agenty` cluster, start a local image registry, and install Envoy Gateway, Prometheus, Alertmanager and [centralized logging](#container-logs). The cluster has one control-plane node and one worker. The Mac's `127.0.0.1:8080` forwards to the worker's Envoy NodePort `30000`.
 
 ```sh
 make kind_create
@@ -9,7 +9,7 @@ kubectl get nodes
 
 Cluster startup adds the Kind context to `~/.kube/config` and makes it current. Run `make kind_use_context` to switch back to this cluster later. If your shell sets `KUBECONFIG`, unset it to use `~/.kube/config`.
 
-`make kind_create` can be rerun to finish setup or reapply Envoy and monitoring. Set `CLUSTER_NAME` to choose a separate cluster and `HTTP_PORT` to change the Mac port. The port and host directory are set when kind creates the worker. To change them on an existing cluster, create a cluster with a different name or delete and recreate it. `make kind_destroy` deletes the cluster and its Kubernetes resources.
+`make kind_create` can be rerun to finish setup or reapply Envoy, monitoring and logging. Set `CLUSTER_NAME` to choose a separate cluster and `HTTP_PORT` to change the Mac port. The port and host directory are set when kind creates the worker. To change them on an existing cluster, create a cluster with a different name or delete and recreate it. `make kind_destroy` deletes the cluster and its Kubernetes resources.
 
 ## Monitoring and alert routing
 
@@ -28,7 +28,37 @@ Edit [values.yaml](kind/monitoring/values.yaml) for Prometheus settings and aler
 
 Envoy serves [Prometheus](http://127.0.0.1:8080/prometheus/) and [Alertmanager](http://127.0.0.1:8080/alertmanager/) through two HTTPRoutes on the local gateway port. If you chose a different `HTTP_PORT`, use the URLs printed by Make. The monitoring UIs and APIs are unauthenticated. The [Alertmanager status page](http://127.0.0.1:8080/alertmanager/#/status) shows the active configuration.
 
-Monitoring data uses cluster-local volumes and is cleared by `make kind_destroy`.
+Monitoring data, indexed logs and Vector checkpoints are cleared by `make kind_destroy`.
+
+## Container logs
+
+Cluster creation installs [Elasticsearch](kind/logging/elasticsearch/), [Vector](kind/logging/vector.yaml) and the [Prometheus exporter](kind/logging/exporter.yaml) in the `logging` namespace. Use `make logging_apply` to reapply Envoy and logging independently of the monitoring stack.
+
+Vector runs on every node, including the control plane. It reads container stdout and stderr from `/var/log/pods`, excludes its own pods and keeps checkpoints in `/var/lib/vector` on each node. Elasticsearch stores the `logs-kubernetes-kind` data stream on a 5 GiB claim. The [index template](kind/logging/template.json) sets two-day retention. Cleanup runs after backing indices roll over, so older messages can remain visible.
+
+Envoy strips `/elasticsearch` before forwarding requests to the [Elasticsearch REST API](http://127.0.0.1:8080/elasticsearch/). The API allows unauthenticated reads and writes. Keep it on a trusted local cluster and avoid logging sensitive data.
+
+Check node coverage and search for the latest messages from a namespace. Adjust the port and namespace as needed.
+
+```sh
+kubectl -n logging get daemonset vector
+es=http://127.0.0.1:8080/elasticsearch
+curl -fsS "$es/_cluster/health?pretty"
+curl -fsS "$es/logs-kubernetes-kind/_search?pretty" -H 'Content-Type: application/json' -d '{
+  "size": 10,
+  "sort": [{"@timestamp": "desc"}],
+  "query": {"term": {"kubernetes.pod_namespace": "kube-system"}},
+  "_source": ["@timestamp", "kubernetes.pod_node_name", "kubernetes.pod_name", "message"]
+}'
+```
+
+Prometheus discovers the exporter's annotated Service and scrapes its internal `/metrics` endpoint. Run these queries individually in [Prometheus](http://127.0.0.1:8080/prometheus/query).
+
+| Query | What to check |
+| --- | --- |
+| `up{service="elasticsearch-exporter"}` | A value of 1 means the exporter is reachable. |
+| `elasticsearch_cluster_health_status == 1` | The `color` label gives the current cluster health. |
+| `sum(rate(elasticsearch_indices_indexing_index_total[5m]))` | Indexing operations per second across the cluster. |
 
 ## Build and pull local images
 
