@@ -1,6 +1,6 @@
 # Local Kubernetes cluster
 
-Install Docker Desktop, kind v0.27 or newer, kubectl, Helm, OpenSSL and curl 7.76 or newer. Start Docker Desktop, then run `make kind_create` to create the `agenty` cluster, start a writable registry and [image caches](#public-image-caches), and install Envoy Gateway, Prometheus, Alertmanager and [centralized logging](#container-logs). The cluster has one control-plane node and one worker. The Mac's `127.0.0.1:8080` forwards to the worker's Envoy NodePort `30000`.
+Install Docker Desktop, kind v0.27 or newer, kubectl, Helm, OpenSSL and curl 7.76 or newer. Start Docker Desktop, then run `make kind_create` to create the `agenty` cluster, start a writable registry and [image caches](#public-image-caches), and install Envoy Gateway, [Dex](#shared-login-with-dex), Prometheus, Alertmanager and [centralized logging](#container-logs). The cluster has one control-plane node and one worker. The Mac's `127.0.0.1:8080` forwards to the worker's Envoy NodePort `30000`.
 
 ```sh
 make kind_create
@@ -9,7 +9,29 @@ kubectl get nodes
 
 Cluster startup adds the Kind context to `~/.kube/config` and makes it current. Run `make kind_use_context` to switch back to this cluster later. If your shell sets `KUBECONFIG`, unset it to use `~/.kube/config`.
 
-`make kind_create` can be rerun to finish setup or reapply Envoy, monitoring and logging. Set `CLUSTER_NAME` to choose a separate cluster and `HTTP_PORT` to change the Mac port. The port and host directory are set when kind creates the worker. To change them on an existing cluster, create a cluster with a different name or delete and recreate it. `make kind_destroy` deletes the cluster and its Kubernetes resources.
+`make kind_create` can be rerun to finish setup or reapply Envoy, Dex, monitoring and logging. Set `CLUSTER_NAME` to choose a separate cluster and `HTTP_PORT` to change the Mac port. The port and host directory are set when kind creates the worker. To change them on an existing cluster, create a cluster with a different name or delete and recreate it. `make kind_destroy` deletes the cluster and its Kubernetes resources.
+
+## Shared login with Dex
+
+`make kind_create` installs the [Dex chart](kind/dex/) as a separate Helm release named `dex` in the `dex` namespace. `make dex_apply` installs or updates it on an existing cluster. The default issuer path and client registration are compatible with Agenty. The example Python server remains unauthenticated. See the [discovery document](http://127.0.0.1:8080/agenty-idp/.well-known/openid-configuration) for the default port.
+
+Use these public test accounts only on a trusted local cluster. Enter the short username in Dex's email field.
+
+| Username | Password | Groups |
+| --- | --- | --- |
+| `test1` | `password1` | `developers`, `team-a` |
+| `test2` | `password2` | `developers`, `team-b` |
+
+The [chart values](kind/dex/values.yaml) define user IDs, bcrypt password hashes, group memberships and OAuth clients. To register another application, add an entry under `clients` with its client ID, display name and exact callback path. For example, keep the existing `agenty` entry, add `dashboard` under the same `clients` key and rerun `make dex_apply`.
+
+```yaml
+clients:
+  dashboard:
+    name: Dashboard
+    callbackPath: /dashboard/auth/callback
+```
+
+The chart generates a separate `dex-client-<id>` Secret per client and reuses it on upgrades. Give each application only its own `client-secret` key. The browser uses the gateway origin and the actual published port. A pod can reach the same provider at `http://dex.dex.svc:5556/agenty-idp`. Validate tokens against the public issuer. Dex keeps signing keys and authorization codes in memory, so a restart can interrupt an in-progress login.
 
 ## Monitoring and alert routing
 
@@ -61,6 +83,7 @@ Prometheus discovers the exporter's annotated Service and scrapes its internal `
 | Upstream | Cache container and Docker volume | Images used here |
 | --- | --- | --- |
 | `docker.io` | `agenty-cache-docker-io` | Envoy Gateway, Envoy, Vector |
+| `ghcr.io` | `agenty-cache-ghcr-io` | Dex |
 | `quay.io` | `agenty-cache-quay-io` | Prometheus, Alertmanager, config reloader, Elasticsearch exporter |
 | `docker.elastic.co` | `agenty-cache-docker-elastic-co` | Elasticsearch, Kibana |
 | `registry.k8s.io` | `agenty-cache-registry-k8s-io` | kube-state-metrics |
